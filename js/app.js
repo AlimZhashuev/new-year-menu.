@@ -974,9 +974,11 @@
      Интервал: ?sync=10 — каждые 10 секунд (минимум 3 с), ?sync=0 — выключить.
      Шаги приготовления, иллюстрации и описания остаются локальными. */
   var SYNC_SHEET_ID = '1Onu8DxRbG90Z2w_Evu_sZeTzrniwQFGK13P4AefJTcc';
-  var SYNC_INTERVAL_MS = 20000;
+  /* Максимальная частота — не чаще раза в секунду: следующая проверка стартует
+     не раньше чем через SYNC_INTERVAL_MS после предыдущей. */
+  var SYNC_INTERVAL_MS = 1000;
   var gvizSeq = 0;
-  var syncState = { running: null, timer: null, intervalMs: SYNC_INTERVAL_MS, lastOk: null, error: '', warning: '' };
+  var syncState = { running: null, timer: null, intervalMs: SYNC_INTERVAL_MS, lastOk: null, lastStart: 0, error: '', warning: '' };
 
   var SHEET_DISH = [
     ['Яичница', 'eggs'], ['Нарезка', 'coldcuts'], ['Мюсли/каша', 'muesli'], ['Кофе', 'coffee'],
@@ -1381,7 +1383,8 @@
   }
   function renderSyncChip() {
     if (syncState.running) return;
-    var every = 'Проверка каждые ' + Math.round(syncState.intervalMs / 1000) + ' с; нажмите ↻, чтобы проверить сейчас.';
+    var sec = Math.round(syncState.intervalMs / 1000);
+    var every = 'Проверка не чаще раза в ' + (sec === 1 ? 'секунду' : sec + ' с') + '; нажмите ↻, чтобы проверить сейчас.';
     if (syncState.error) {
       setSyncChip('error',
         syncState.lastOk ? ('Нет связи с таблицей · данные на ' + clockText(syncState.lastOk)) : 'Нет связи с таблицей · показаны сохранённые данные',
@@ -1396,7 +1399,6 @@
 
   function runSync() {
     if (syncState.running) return syncState.running;
-    setSyncChip('syncing', 'Проверяю таблицу…', 'Читаю листы «Меню», «Нормы и рецепты», «Список покупок» и «2027»');
     function settle(p) { return p.then(function (v) { return { ok: true, v: v }; }, function (e) { return { ok: false, e: e }; }); }
     var tasks = [
       gvizJsonp('Меню', 'A1:J8').then(gvizRows).then(function (rows) {
@@ -1460,25 +1462,35 @@
     if (q.sync !== undefined && q.sync !== '') {
       var sec = parseFloat(String(q.sync).replace(',', '.'));
       if (sec === 0) { chip.style.display = 'none'; return; }   /* ?sync=0 — синхронизация выключена */
-      if (!isNaN(sec)) intervalMs = Math.min(3600000, Math.max(3000, sec * 1000));
+      if (!isNaN(sec)) intervalMs = Math.min(3600000, Math.max(1000, sec * 1000));   /* не чаще раза в секунду */
     }
     syncState.intervalMs = intervalMs;
 
     function schedule(delay) {
       if (syncState.timer) window.clearTimeout(syncState.timer);
       syncState.timer = window.setTimeout(function () {
+        syncState.timer = null;
         if (document.hidden) { schedule(syncState.intervalMs); return; }
         triggerSync();
       }, delay == null ? syncState.intervalMs : delay);
     }
     function triggerSync() {
       if (syncState.timer) { window.clearTimeout(syncState.timer); syncState.timer = null; }
-      runSync().then(function () { schedule(); }, function () { schedule(); });
+      if (syncState.running) return;      /* проверка уже идёт — следующая запланируется после её завершения */
+      var started = Date.now();
+      syncState.lastStart = started;
+      function next() { schedule(Math.max(0, syncState.intervalMs - (Date.now() - started))); }
+      runSync().then(next, next);
     }
     window.NY_SYNC.trigger = triggerSync;
-    $('#syncNow').addEventListener('click', triggerSync);
+    $('#syncNow').addEventListener('click', function () {
+      if (syncState.running) return;
+      setSyncChip('syncing', 'Проверяю таблицу…', 'Читаю листы «Меню», «Нормы и рецепты», «Список покупок» и «2027»');
+      triggerSync();
+    });
     document.addEventListener('visibilitychange', function () { if (!document.hidden) triggerSync(); });
     window.addEventListener('online', function () { triggerSync(); });
+    setSyncChip('syncing', 'Проверяю таблицу…', 'Читаю листы «Меню», «Нормы и рецепты», «Список покупок» и «2027»');
     triggerSync();
   }
 
