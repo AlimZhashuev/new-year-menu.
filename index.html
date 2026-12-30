@@ -1362,8 +1362,8 @@
       <ul class="hero__stats" aria-label="Коротко о поездке">
         <li><b>5</b><span>дней</span></li>
         <li><b>21</b><span>рецепт</span></li>
-        <li><b>46</b><span>чел.-дней</span></li>
-        <li><b>3 751</b><span>ккал в пике</span></li>
+        <li><b id="statPersonDays">46</b><span>чел.-дней</span></li>
+        <li><b id="statPeak">3 571</b><span>ккал в пике</span></li>
       </ul>
 
       <div class="countdown" id="countdown" aria-label="Обратный отсчёт до Нового года">
@@ -1421,7 +1421,7 @@
       <div class="calc" id="calc" data-reveal>
         <div class="calc__text">
           <h3>Калькулятор запасов</h3>
-          <p>Нормы из таблицы — на человеко-день. В поездке 46 человеко-дней: 4 + 13 + 16 + 9 + 4 гостей по дням.</p>
+          <p>Нормы из таблицы — на человеко-день. <span id="calcTripText">В поездке 46 человеко-дней: 4 + 13 + 16 + 9 + 4 гостей по дням.</span></p>
         </div>
         <div class="calc__controls">
           <div class="stepper">
@@ -1449,7 +1449,7 @@
       <header class="sec-head sec-head--light">
         <span class="sec-head__num">04</span>
         <h2>Калорийность по дням</h2>
-        <p>Сколько килокалорий на человека приходится на каждый день поездки — и как это соотносится со средним за поездку (3 305 ккал).</p>
+        <p>Сколько килокалорий на человека приходится на каждый день поездки — и как это соотносится со средним за поездку (<span id="kcalAvgText">3 254 ккал</span>).</p>
       </header>
       <div class="kpis viz-root" id="kpiRow"></div>
       <div class="chart-card viz-root" id="chartCard" data-reveal></div>
@@ -1462,7 +1462,7 @@
       <header class="sec-head">
         <span class="sec-head__num">05</span>
         <h2>Список покупок</h2>
-        <p>Список перенесён из таблицы «Список покупок»: 11 разделов и 95 позиций. Отмечайте купленное — прогресс сохраняется в браузере. Пункты без галочки в таблице помечены «не отмечено».</p>
+        <p>Список перенесён из таблицы «Список покупок»: <span id="shopGroupsCount">11 разделов</span> и <span id="shopItemsCount">95 позиций</span>. Отмечайте купленное — прогресс сохраняется в браузере. Пункты без галочки в таблице помечены «не отмечено».</p>
       </header>
       <div class="shop-bar" data-reveal>
         <div class="shop-bar__progress">
@@ -1486,9 +1486,18 @@
       </a>
       <p>Пять дней на даче: меню, продукты и рецепты в одном месте.</p>
     </div>
-    <p class="footer__note">Составлено по таблицам поездки: «Меню», «Нормы и рецепты», «Список покупок», «Расчёт блюд».<br>Среднее — 3 305 ккал на человека в день (46 чел.-дней, 152 046 ккал).</p>
+    <p class="footer__note">Составлено по таблицам поездки: «Меню», «Нормы и рецепты», «Список покупок», «Расчёт блюд».<br><span id="footerCalcText">Среднее — 3 254 ккал на человека в день (46 чел.-дней, 149 704 ккал).</span></p>
   </div>
 </footer>
+
+<!-- ═══════════ Индикатор синхронизации с Google-таблицей ═══════════ -->
+<div class="sync-chip" id="syncChip" data-state="syncing" role="status" aria-live="polite">
+  <span class="sync-chip__dot" aria-hidden="true"></span>
+  <span class="sync-chip__text" id="syncText">Проверяю таблицу…</span>
+  <button class="sync-chip__btn" id="syncNow" type="button" title="Проверить таблицу сейчас" aria-label="Проверить таблицу сейчас">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><use href="#ui-reset"/></svg>
+  </button>
+</div>
 
 <!-- ═══════════ Модальное окно рецепта ═══════════ -->
 <div class="modal" id="modal" aria-hidden="true">

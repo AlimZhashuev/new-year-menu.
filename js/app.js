@@ -76,8 +76,12 @@
 
   function dishCard(item) {
     var d = D.DISHES[item.id];
-    if (!d) return '';
-    var cat = D.CATEGORIES[d.cat];
+    if (!d) {
+      /* блюдо появилось в таблице, но его ещё нет в каталоге сайта — показываем без рецепта */
+      if (!item.name) return '';
+      d = { name: item.name, cat: 'mains', art: 'ill-separate', sub: '', ready: true };
+    }
+    var cat = D.CATEGORIES[d.cat] || { label: '', tone: 'cream' };
     var hasRecipe = Array.isArray(d.steps);
     var qtyBits = [];
     if (item.total) qtyBits.push('<b>' + esc(item.total) + '</b>');
@@ -495,7 +499,7 @@
   /* ═══════════════════════════════════════════════════════════
      05 · Список покупок
      ═══════════════════════════════════════════════════════════ */
-  var SHOP_KEY = 'ny-menu-2027-shopping-v2';
+  var SHOP_KEY = 'ny-menu-2027-shopping-v3';
   var shopGroupsEl = $('#shopGroups');
   var shopFillEl = $('#shopFill');
   var shopDoneEl = $('#shopDone');
@@ -514,6 +518,8 @@
   function saveShop() {
     try { window.localStorage.setItem(SHOP_KEY, JSON.stringify(shopState)); } catch (err) { /* недоступно — просто не сохраняем */ }
   }
+  /* ключ отметки — «раздел :: позиция», чтобы отметки переживали обновление списка из таблицы */
+  function shopItemId(group, item) { return group + ' :: ' + item.name; }
 
   function renderShopping() {
     var total = 0;
@@ -525,13 +531,13 @@
           '<span class="shop-group__count" data-count="' + gi + '"></span>' +
         '</header>' +
         '<ul class="shop-list">' +
-          g.items.map(function (item, ii) {
-            var id = 'g' + gi + '-' + ii;
+          g.items.map(function (item) {
+            var id = shopItemId(g.group, item);
             total++;
             var checked = !!shopState[id];
             var flag = item.flag ? '<em class="shop-item__flag">' + esc(item.flag) + '</em>' : '';
             return '<li><label class="shop-item' + (checked ? ' is-done' : '') + '">' +
-              '<input type="checkbox" data-shop="' + id + '"' + (checked ? ' checked' : '') + '>' +
+              '<input type="checkbox" data-shop="' + esc(id) + '"' + (checked ? ' checked' : '') + '>' +
               '<span class="shop-item__box"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#ui-check"></use></svg></span>' +
               '<span class="shop-item__text">' +
                 '<span class="shop-item__line"><b>' + esc(item.name) + '</b> — ' + esc(item.qty) + flag + '</span>' +
@@ -550,9 +556,9 @@
     var done = 0, total = 0;
     D.SHOPPING.forEach(function (g, gi) {
       var gDone = 0;
-      g.items.forEach(function (_, ii) {
+      g.items.forEach(function (item) {
         total++;
-        if (shopState['g' + gi + '-' + ii]) { done++; gDone++; }
+        if (shopState[shopItemId(g.group, item)]) { done++; gDone++; }
       });
       var c = shopGroupsEl.querySelector('[data-count="' + gi + '"]');
       if (c) {
@@ -574,15 +580,13 @@
   var modalContentEl = $('#modalContent');
   var modalOpen = false;
   var lastFocus = null;
+  var currentRecipeId = null;
 
-  function openRecipe(id, trigger) {
+  function recipeHtml(id) {
     var d = D.DISHES[id];
-    if (!d || !Array.isArray(d.steps)) return;
-    var cat = D.CATEGORIES[d.cat];
-    lastFocus = trigger || document.activeElement;
-
-    modalContentEl.innerHTML =
-      '<div class="modal__head tone-' + cat.tone + '">' +
+    if (!d || !Array.isArray(d.steps)) return '';
+    var cat = D.CATEGORIES[d.cat] || { label: '', tone: 'cream' };
+    return '<div class="modal__head tone-' + cat.tone + '">' +
         '<div class="modal__art"><svg viewBox="0 0 240 200" aria-hidden="true"><use href="#' + d.art + '"></use></svg></div>' +
         '<div class="modal__intro">' +
           '<span class="modal__cat">' + esc(cat.label) + '</span>' +
@@ -615,6 +619,14 @@
         '</div>' +
         (d.tip ? '<div class="recipe-tip"><b>Совет</b><span>' + esc(d.tip) + '</span></div>' : '') +
       '</div>';
+  }
+
+  function openRecipe(id, trigger) {
+    var d = D.DISHES[id];
+    if (!d || !Array.isArray(d.steps)) return;
+    lastFocus = trigger || document.activeElement;
+    currentRecipeId = id;
+    modalContentEl.innerHTML = recipeHtml(id);
 
     modalEl.classList.add('is-open');
     modalEl.setAttribute('aria-hidden', 'false');
@@ -637,6 +649,7 @@
     modalEl.setAttribute('aria-hidden', 'true');
     document.body.classList.remove('no-scroll');
     modalOpen = false;
+    currentRecipeId = null;
     if (lastFocus && typeof lastFocus.focus === 'function') {
       lastFocus.focus({ preventScroll: true });
     }
@@ -953,6 +966,534 @@
   }
 
   /* ═══════════════════════════════════════════════════════════
+     Синхронизация с Google-таблицей поездки (живое обновление)
+     ═══════════════════════════════════════════════════════════
+     Сайт статический, но раз в SYNC_INTERVAL_MS перечитывает таблицу через
+     Google Visualization API (JSONP) и, если данные изменились, обновляет
+     меню, калории, составы рецептов, «свободный доступ» и список покупок.
+     Интервал: ?sync=10 — каждые 10 секунд (минимум 3 с), ?sync=0 — выключить.
+     Шаги приготовления, иллюстрации и описания остаются локальными. */
+  var SYNC_SHEET_ID = '1Onu8DxRbG90Z2w_Evu_sZeTzrniwQFGK13P4AefJTcc';
+  var SYNC_INTERVAL_MS = 20000;
+  var gvizSeq = 0;
+  var syncState = { running: null, timer: null, intervalMs: SYNC_INTERVAL_MS, lastOk: null, error: '', warning: '' };
+
+  var SHEET_DISH = [
+    ['Яичница', 'eggs'], ['Нарезка', 'coldcuts'], ['Мюсли/каша', 'muesli'], ['Кофе', 'coffee'],
+    ['Стейки', 'steaks'], ['Пицца', 'pizza'], ['Куриный шашлык', 'chickenSkewer'], ['Свиной шашлык', 'porkSkewer'],
+    ['Фаршированные шампиньоны', 'stuffedMushrooms'], ['Овощи на мангале', 'grilledVeg'],
+    ['Крабовый салат', 'crabSalad'], ['Грузинский овощной салат', 'georgianSalad'],
+    ['Салат с руколой, инжиром и брынзой', 'arugulaSalad'],
+    ['Бутерброды со шпротами', 'spratsSandwich'], ['Бутерброды с красной рыбой', 'salmonSandwich'],
+    ['Канапе из огурца с красной рыбой', 'cucumberCanape'], ['Канапе с мясной нарезкой', 'meatCanape'],
+    ['Фруктовая нарезка', 'fruitPlatter'], ['Лагман', 'lagman'], ['Дошираки', 'doshirak'],
+    ['Глинтвейн', 'mulledWine'],
+    ['Остатки праздничного ужина', 'leftovers'], ['Остатки лагмана', 'lagmanLeftovers'],
+    ['Сметана к лагману', 'sourCream'], ['Корнишоны', 'pickles'], ['Отдельная закупка', 'separate']
+  ];
+  var SHOP_META = {
+    'Овощи, фрукты и зелень': ['ic-carrot', 'sage'],
+    'Мясо и колбасные изделия': ['ic-meat', 'peach'],
+    'Рыба и морепродукты': ['ic-fish', 'sky'],
+    'Молочные продукты и яйца': ['ic-milk', 'butter'],
+    'Хлеб и выпечка': ['ic-bread', 'sand'],
+    'Бакалея и крупы': ['ic-basket', 'cream'],
+    'Консервы и соусы': ['ic-jar', 'berry'],
+    'Сладости и снеки': ['ic-chips', 'sun'],
+    'Безалкогольные напитки': ['ic-cola', 'sky'],
+    'Хозяйственные товары': ['ic-paper', 'mint'],
+    'Алкоголь': ['ic-beer', 'amber']
+  };
+
+  function sheetDishId(name) {
+    var n = String(name || '').trim().toLowerCase();
+    if (!n) return null;
+    var i, k;
+    for (i = 0; i < SHEET_DISH.length; i++) if (SHEET_DISH[i][0].toLowerCase() === n) return SHEET_DISH[i][1];
+    for (i = 0; i < SHEET_DISH.length; i++) {
+      k = SHEET_DISH[i][0].toLowerCase();
+      if (n.indexOf(k) === 0) return SHEET_DISH[i][1];
+    }
+    return null;
+  }
+
+  function sheetNum(v) {
+    if (typeof v === 'number') return v;
+    if (v === null || v === undefined) return NaN;
+    var s = String(v).replace(/\s| /g, '').replace(',', '.');
+    return s === '' ? NaN : Number(s);
+  }
+  function truthy(v) {
+    return v === true || v === 1 || v === '1' || v === 'TRUE' || v === 'true' || v === 'ИСТИНА';
+  }
+  function sheetDate(v) {
+    if (typeof v !== 'string') return '';
+    var m = v.trim().match(/^(\d{1,2})\.(\d{1,2})\.(\d{4})$/);
+    if (!m) return '';
+    return ('0' + m[1]).slice(-2) + '.' + ('0' + m[2]).slice(-2) + '.' + m[3];
+  }
+  function fmtNum(x, digits) {
+    var p = Math.pow(10, digits);
+    var r = Math.round(x * p) / p;
+    return r.toLocaleString('ru-RU', { maximumFractionDigits: digits });
+  }
+  function sheetQty(amt, unit, mult) {
+    var v = (Number(amt) || 0) * (mult || 1);
+    if (unit === 'г' && v >= 1000) return fmtNum(v / 1000, 3) + ' кг';
+    if (unit === 'мл' && v >= 1000) return fmtNum(v / 1000, 3) + ' л';
+    return fmtNum(v, 2) + (unit ? ' ' + unit : '');
+  }
+
+  /* JSONP-запрос к gviz (работает и с GitHub Pages, и при открытии файла локально) */
+  function gvizJsonp(sheet, range) {
+    return new Promise(function (resolve, reject) {
+      var cbName = '__nyGviz' + (++gvizSeq) + '_' + Date.now();
+      var script = document.createElement('script');
+      var settled = false;
+      var timer = window.setTimeout(function () { done(new Error('таймаут запроса')); }, 15000);
+      function done(err, data) {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        try { delete window[cbName]; } catch (e) { window[cbName] = undefined; }
+        if (script.parentNode) script.parentNode.removeChild(script);
+        if (err) reject(err); else resolve(data);
+      }
+      window[cbName] = function (resp) {
+        if (!resp || resp.status === 'error') {
+          var err = resp && resp.errors && resp.errors[0];
+          done(new Error(err ? (err.detailed_message || err.message || 'ошибка таблицы') : 'ошибка таблицы'));
+        } else done(null, resp);
+      };
+      script.onerror = function () { done(new Error('нет сети')); };
+      script.src = 'https://docs.google.com/spreadsheets/d/' + SYNC_SHEET_ID +
+        '/gviz/tq?tqx=responseHandler:' + cbName + '&headers=0' +
+        '&sheet=' + encodeURIComponent(sheet) + '&range=' + encodeURIComponent(range) + '&_=' + Date.now();
+      document.head.appendChild(script);
+    });
+  }
+  function gvizRows(resp) {
+    var out = [];
+    var rows = (resp && resp.table && resp.table.rows) || [];
+    rows.forEach(function (r) {
+      out.push((r.c || []).map(function (c) {
+        if (!c) return null;
+        if (c.v !== undefined && c.v !== null) return c.v;
+        if (c.f !== undefined && c.f !== null) return c.f;
+        return null;
+      }));
+    });
+    return out;
+  }
+
+  /* ── Разбор строк листа «Меню» ─────────────────────────────── */
+  function parseMenuLines(text) {
+    var t = text === null || text === undefined ? '' : String(text).trim();
+    if (!t || t === '—' || t === '-' || t === '–') return [];
+    return t.split('\n').map(function (s) { return s.trim(); }).filter(Boolean).map(function (line) {
+      var idx = line.indexOf(' — ');
+      var name = idx >= 0 ? line.slice(0, idx).trim() : line;
+      var rest = idx >= 0 ? line.slice(idx + 3).trim() : '';
+      var total = rest, per = '';
+      var m = rest.match(/^(.*?)\s*\((.+)\)\s*$/);
+      if (m) { total = m[1].trim(); per = m[2].trim(); }
+      var id = sheetDishId(name);
+      var item = {};
+      if (id) item.id = id;
+      else {
+        item.id = 'sheet:' + name.toLowerCase().replace(/[^a-zа-яё0-9]+/gi, '-');
+        item.name = name;
+      }
+      if (total) item.total = total;
+      if (per) item.per = per;
+      return item;
+    });
+  }
+
+  function parseMenuRows(rows, attendance, prevDays) {
+    var days = [];
+    rows.forEach(function (r, i) {
+      if (i === 0) return;
+      var ds = sheetDate(r[0]);
+      if (!ds) return;
+      var people = Math.round(sheetNum(r[1]));
+      var kcal = Math.round(sheetNum(r[5]));
+      if (isNaN(people) || isNaN(kcal)) return;
+      var short = ds.slice(0, 5);
+      var att = attendance && attendance[short];
+      var prev = null;
+      (prevDays || []).forEach(function (p) { if (p.date === ds) prev = p; });
+      var attendanceOut = { breakfast: 0, lunch: 0, dinner: 0 };
+      if (att) { attendanceOut = { breakfast: att.breakfast, lunch: att.lunch, dinner: att.dinner }; }
+      else if (prev && prev.attendance) { attendanceOut = { breakfast: prev.attendance.breakfast, lunch: prev.attendance.lunch, dinner: prev.attendance.dinner }; }
+      days.push({
+        id: 'd' + ds.slice(0, 2),
+        date: ds, short: short, year: ds.slice(6),
+        people: people, kcal: kcal,
+        attendance: attendanceOut,
+        meals: {
+          breakfast: parseMenuLines(r[2]),
+          lunch: parseMenuLines(r[3]),
+          dinner: parseMenuLines(r[4])
+        }
+      });
+    });
+    return days;
+  }
+
+  /* ── Явка по приёмам пищи из листа «2027» ──────────────────────
+     Колонки листа: A — №, B — имя, далее блоки по 3 колонки (З, О, У)
+     для дней 30.12, 31.12, 01.01, 02.01, 03.01 (начиная с колонки E).
+     Заголовки gviz может «съесть» как строку заголовков таблицы, поэтому
+     даты берём из листа «Меню» по порядку дней. */
+  function parseAttendanceRows(rows, days) {
+    var res = {};
+    var keys = (days && days.length) ? days.map(function (d) { return d.short; }) : ['30.12', '31.12', '01.01', '02.01', '03.01'];
+    var blocks = keys.map(function (k) { return { dd: k, breakfast: 0, lunch: 0, dinner: 0 }; });
+    rows.forEach(function (r) {
+      var first = r[0];
+      var isPerson = (typeof first === 'number' && first > 0) || (typeof first === 'string' && /^\d+([.,]0+)?$/.test(first.trim()));
+      if (!isPerson) return;
+      for (var i = 0; i < blocks.length; i++) {
+        if (truthy(r[4 + i * 3])) blocks[i].breakfast++;
+        if (truthy(r[5 + i * 3])) blocks[i].lunch++;
+        if (truthy(r[6 + i * 3])) blocks[i].dinner++;
+      }
+    });
+    blocks.forEach(function (b) { res[b.dd] = b; });
+    return res;
+  }
+
+  /* ── Составы рецептов из листа «Нормы и рецепты» ───────────── */
+  function parseNormsRows(rows) {
+    var map = {};
+    rows.forEach(function (r, i) {
+      if (i === 0) return;
+      var dish = r[0] ? String(r[0]).trim() : '';
+      var ing = r[2] ? String(r[2]).trim() : '';
+      if (!dish || !ing) return;
+      var g = map[dish] || (map[dish] = { base: sheetNum(r[1]) || 1, items: [], kcal: 0 });
+      g.items.push({ name: ing, amt: sheetNum(r[4]) || 0, unit: r[3] ? String(r[3]).trim() : '' });
+      var o = sheetNum(r[6]);
+      if (!isNaN(o)) g.kcal += o;
+    });
+    return map;
+  }
+  function applyNormsMap(map) {
+    var changed = false;
+    Object.keys(map).forEach(function (dish) {
+      var id = sheetDishId(dish);
+      if (!id) return;
+      var d = D.DISHES[id];
+      if (!d || !Array.isArray(d.steps)) return;
+      var g = map[dish];
+      if (!g.items.length) return;
+      var mult = id === 'pizza' ? 2 : 1;   /* в рецепте пицца указана на 1 пиццу = 2 порции */
+      var ings = g.items.map(function (it) { return [it.name, sheetQty(it.amt, it.unit, mult)]; });
+      var kcalN = Math.round(g.kcal);
+      var kcal = kcalN > 0 ? '≈ ' + kcalN.toLocaleString('ru-RU') + ' ккал/порция' : '';
+      if (JSON.stringify(ings) !== JSON.stringify(d.ingredients)) { d.ingredients = ings; changed = true; }
+      if (kcal && d.kcal !== kcal) { d.kcal = kcal; changed = true; }
+    });
+    return changed;
+  }
+
+  /* ── Список покупок из листа «Список покупок» ──────────────── */
+  function parseShopRows(rows) {
+    var groups = [];
+    rows.forEach(function (r, i) {
+      if (i === 0) return;
+      var mark = r[0];
+      var name = r[1] !== null && r[1] !== undefined ? String(r[1]).trim() : '';
+      var qty = r[2] !== null && r[2] !== undefined ? String(r[2]).trim() : '';
+      var note = r[3] !== null && r[3] !== undefined ? String(r[3]).trim() : '';
+      if (!name) return;
+      if (!qty && (mark === null || mark === undefined)) {
+        var meta = SHOP_META[name] || ['ic-basket', 'cream'];
+        groups.push({ group: name, icon: meta[0], tone: meta[1], items: [] });
+        return;
+      }
+      if (!groups.length) return;
+      /* джин в закупку не входит — он уже есть в наличии */
+      if (name === 'Джин' && (/^0\s/.test(qty) || qty === '0' || /уже есть/i.test(qty + ' ' + note))) {
+        groups[groups.length - 1].items.push({
+          name: name, qty: 'уже есть — 2,5 л', note: 'В закупку не входит, брать не нужно', flag: 'не покупать'
+        });
+        return;
+      }
+      if (/^0\s*[а-яa-z.]*$/i.test(qty)) return;      /* нулевые позиции не показываем */
+      var item = { name: name, qty: qty };
+      if (note) item.note = note;
+      if (mark === false) item.flag = 'не отмечено';
+      groups[groups.length - 1].items.push(item);
+    });
+    return groups.filter(function (g) { return g.items.length > 0; });
+  }
+
+  /* ── «В свободном доступе» из текстового блока листа «Меню» ── */
+  function parseFreeText(text, personDays) {
+    if (!text) return false;
+    var lines = String(text).split('\n').map(function (s) { return s.trim(); }).filter(Boolean);
+    var changed = false;
+    function find(re) {
+      for (var i = 0; i < lines.length; i++) { var m = lines[i].match(re); if (m) return m; }
+      return null;
+    }
+    function day(id) { for (var i = 0; i < D.FREE_DAILY.length; i++) if (D.FREE_DAILY[i].id === id) return D.FREE_DAILY[i]; return null; }
+    function trip(id) { for (var i = 0; i < D.FREE_TRIP.length; i++) if (D.FREE_TRIP[i].id === id) return D.FREE_TRIP[i]; return null; }
+    function upd(obj, key, val) {
+      if (!obj || val === undefined || val === null || val === '') return;
+      if (obj[key] !== val) { obj[key] = val; changed = true; }
+    }
+    var m, o;
+    m = find(/^Мандарины\s*—\s*(\d+)\s*г\/чел\.\/день/); if (m) upd(day('mandarins'), 'rate', +m[1]);
+    m = find(/^Печенье\s*—\s*(\d+)\s*г/); if (m) upd(day('cookies'), 'rate', +m[1]);
+    m = find(/Чай чёрный\s*—\s*(\d+)\s*г/); if (m) upd(day('tea-black'), 'rate', +m[1]);
+    m = find(/Чай зелёный\s*—\s*(\d+)\s*г/); if (m) upd(day('tea-green'), 'rate', +m[1]);
+    m = find(/^Сахар\s*—\s*(\d+)\s*г/); if (m) upd(day('sugar'), 'rate', +m[1]);
+    m = find(/Кола\s*—\s*([\d.,]+)\s*л\s*\(≈\s*(\d+)\s*мл\/чел\.\/день\)/);
+    if (m) {
+      o = day('cola');
+      upd(o, 'rate', +m[2]);
+      upd(o, 'rateCalc', Math.round(sheetNum(m[1]) * 1000 / Math.max(1, personDays) * 10000) / 10000);
+      upd(o, 'note', 'В закупке — ' + m[1] + ' л на поездку');
+    }
+    m = find(/сок\s*—\s*([\d.,]+)\s*л\s*\(≈\s*(\d+)\s*мл\/чел\.\/день\)/i);
+    if (m) {
+      o = day('juice');
+      upd(o, 'rate', +m[2]);
+      upd(o, 'rateCalc', Math.round(sheetNum(m[1]) * 1000 / Math.max(1, personDays) * 10000) / 10000);
+      upd(o, 'note', 'В закупке — ' + m[1] + ' л на поездку');
+    }
+    m = find(/^Чипсы\s*—\s*(\d+)\s*пач/); if (m) upd(trip('chips'), 'value', m[1] + ' пачек');
+    m = find(/^Семечки[^—]*—\s*(\d+)\s*больш\w*\s*пач\w*\s*\(по\s*(\d+)\s*г/);
+    if (m) upd(trip('seeds'), 'value', m[1] + ' × ' + m[2] + ' г');
+    m = find(/^Тоник.*—\s*([\d.,]+)\s*л/); if (m) upd(trip('tonic'), 'value', m[1] + ' л');
+    m = find(/пиво тёмное\s*—\s*(\d+)\s*банок,\s*светлое\s*—\s*(\d+)/);
+    if (m) {
+      upd(trip('beer'), 'value', m[1] + ' + ' + m[2] + ' банки');
+      upd(trip('beer'), 'note', 'Жигули Барное: тёмное — ' + m[1] + ' банок, светлое — ' + m[2] + ' банки');
+    }
+    m = find(/джин\s*—\s*([\d.,]+)\s*л/); if (m) upd(trip('gin'), 'value', m[1] + ' л');
+    m = find(/^Помидоры черри\s*—\s*(\d+)\s+(\S+)/); if (m) upd(trip('cherry'), 'value', m[1] + ' ' + m[2]);
+    m = find(/^Рычал-Су\s*—\s*([\d.,]+)\s*л/); if (m) upd(trip('rychal'), 'value', m[1] + ' л');
+    m = find(/Лимоны\s*—\s*(\d+)\s*шт/); if (m) upd(trip('lemons'), 'value', '+' + m[1] + ' шт.');
+    m = find(/горчичное масло\s*—\s*(\d+)\s*бутылк/); if (m) upd(trip('mustard-oil'), 'value', m[1] + ' бутылка');
+    m = find(/кетчуп шашлычный\s*—\s*(\d+)\s*г/); if (m) upd(trip('ketchup'), 'value', m[1] + ' г');
+    return changed;
+  }
+
+  /* ── Применение полученных из таблицы данных к сайту ───────── */
+  function daysSignature(days) {
+    return JSON.stringify(days.map(function (d) {
+      return [d.date, d.people, d.kcal, d.attendance.breakfast, d.attendance.lunch, d.attendance.dinner,
+        ['breakfast', 'lunch', 'dinner'].map(function (k) {
+          return (d.meals[k] || []).map(function (it) { return [it.id, it.name || '', it.total || '', it.per || '']; });
+        })];
+    }));
+  }
+
+  function applySheetData(payload) {
+    var report = { menu: false, norms: false, shop: false, free: false, shopSkipped: 0 };
+
+    /* 1. Меню, явка, калорийность */
+    if (payload.menu) {
+      var preDays = parseMenuRows(payload.menu, null, D.DAYS);
+      var att = (payload.attendance && preDays.length) ? parseAttendanceRows(payload.attendance, preDays) : null;
+      var days = parseMenuRows(payload.menu, att, D.DAYS);
+      if (days.length && daysSignature(days) !== daysSignature(D.DAYS)) {
+        D.DAYS = days;
+        D.PERSON_DAYS = days.reduce(function (a, d) { return a + d.people; }, 0);
+        D.KCAL_TOTAL = days.reduce(function (a, d) { return a + d.kcal * d.people; }, 0);
+        D.REF_KCAL = Math.round(D.KCAL_TOTAL / Math.max(1, D.PERSON_DAYS));
+        state.personDays = D.PERSON_DAYS;
+        if (state.day >= D.DAYS.length) state.day = 0;
+        renderDayTabs();
+        renderDayPanel();
+        renderKpis();
+        renderChart();
+        report.menu = true;
+      }
+    }
+
+    /* 2. Составы и калорийность рецептов */
+    if (payload.norms) {
+      var map = parseNormsRows(payload.norms);
+      if (applyNormsMap(map)) {
+        report.norms = true;
+        if (modalOpen && currentRecipeId) modalContentEl.innerHTML = recipeHtml(currentRecipeId);
+      }
+    }
+
+    /* 3. Список покупок (только если ответ полный — фильтр в таблице мог скрыть строки) */
+    if (payload.shop) {
+      var groups = parseShopRows(payload.shop);
+      var itemsCount = groups.reduce(function (a, g) { return a + g.items.length; }, 0);
+      if (groups.length >= 8 && itemsCount >= 40) {
+        if (JSON.stringify(groups) !== JSON.stringify(D.SHOPPING)) {
+          D.SHOPPING = groups;
+          renderShopping();
+          report.shop = true;
+        }
+      } else {
+        report.shopSkipped = itemsCount;
+      }
+    }
+
+    /* 4. Текст «В свободном доступе» */
+    if (payload.freeText && parseFreeText(payload.freeText, D.PERSON_DAYS || 1)) {
+      renderFree();
+      report.free = true;
+    }
+
+    if (report.menu || report.free) updateCalc();
+    updateSummaryTexts();
+    return report;
+  }
+
+  function updateSummaryTexts() {
+    function set(sel, text) { var el = $(sel); if (el) el.textContent = text; }
+    var pd = D.DAYS.reduce(function (a, d) { return a + d.people; }, 0);
+    var total = D.DAYS.reduce(function (a, d) { return a + d.kcal * d.people; }, 0);
+    var peak = Math.max.apply(null, D.DAYS.map(function (d) { return d.kcal; }));
+    set('#statPersonDays', fmt(pd));
+    set('#statPeak', fmt(peak));
+    set('#kcalAvgText', fmt(D.REF_KCAL) + ' ккал');
+    set('#calcTripText', 'В поездке ' + pd + ' ' + plural(pd, ['человеко-день', 'человеко-дня', 'человеко-дней']) + ': ' +
+      D.DAYS.map(function (d) { return d.people; }).join(' + ') + ' гостей по дням.');
+    var groups = D.SHOPPING.length;
+    var items = D.SHOPPING.reduce(function (a, g) { return a + g.items.length; }, 0);
+    set('#shopGroupsCount', groups + ' ' + plural(groups, ['раздел', 'раздела', 'разделов']));
+    set('#shopItemsCount', items + ' ' + plural(items, ['позиция', 'позиции', 'позиций']));
+    set('#footerCalcText', 'Среднее — ' + fmt(D.REF_KCAL) + ' ккал на человека в день (' + pd + ' чел.-дней, ' + fmt(total) + ' ккал).');
+  }
+
+  /* ── Индикатор и периодическая проверка ────────────────────── */
+  function pad2(n) { return (n < 10 ? '0' : '') + n; }
+  function clockText(d) { return pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds()); }
+  function setSyncChip(stateName, text, title) {
+    var chip = $('#syncChip');
+    if (!chip) return;
+    chip.setAttribute('data-state', stateName);
+    var t = $('#syncText');
+    if (t) t.textContent = text;
+    chip.title = title || '';
+  }
+  function renderSyncChip() {
+    if (syncState.running) return;
+    var every = 'Проверка каждые ' + Math.round(syncState.intervalMs / 1000) + ' с; нажмите ↻, чтобы проверить сейчас.';
+    if (syncState.error) {
+      setSyncChip('error',
+        syncState.lastOk ? ('Нет связи с таблицей · данные на ' + clockText(syncState.lastOk)) : 'Нет связи с таблицей · показаны сохранённые данные',
+        'Не удалось получить таблицу: ' + syncState.error + '. ' + every);
+    } else if (syncState.warning) {
+      setSyncChip('warn', 'Синхронизировано частично · ' + clockText(syncState.lastOk || new Date()), syncState.warning + ' ' + every);
+    } else if (syncState.lastOk) {
+      setSyncChip('ok', 'Таблица синхронизирована · ' + clockText(syncState.lastOk),
+        'Данные совпадают с Google-таблицей. ' + every);
+    }
+  }
+
+  function runSync() {
+    if (syncState.running) return syncState.running;
+    setSyncChip('syncing', 'Проверяю таблицу…', 'Читаю листы «Меню», «Нормы и рецепты», «Список покупок» и «2027»');
+    function settle(p) { return p.then(function (v) { return { ok: true, v: v }; }, function (e) { return { ok: false, e: e }; }); }
+    var tasks = [
+      gvizJsonp('Меню', 'A1:J8').then(gvizRows).then(function (rows) {
+        return { menu: rows, freeText: rows[7] && rows[7][0] ? String(rows[7][0]) : '' };
+      }),
+      gvizJsonp('2027', 'A1:S31').then(gvizRows).then(function (rows) { return { attendance: rows }; }),
+      gvizJsonp('Нормы и рецепты', 'I1:Q151').then(gvizRows).then(function (rows) { return { norms: rows }; }),
+      gvizJsonp('Список покупок', 'A1:D112').then(gvizRows).then(function (rows) { return { shop: rows }; })
+    ];
+    syncState.running = Promise.all(tasks.map(settle)).then(function (results) {
+      var payload = {};
+      var okCount = 0;
+      var firstErr = '';
+      results.forEach(function (r) {
+        if (r.ok) {
+          okCount++;
+          Object.keys(r.v).forEach(function (k) {
+            if (k === 'freeText') { if (r.v[k]) payload[k] = r.v[k]; }
+            else if (r.v[k]) payload[k] = r.v[k];
+          });
+        } else if (!firstErr) {
+          firstErr = r.e && r.e.message ? r.e.message : 'ошибка';
+        }
+      });
+      if (!okCount) throw new Error(firstErr || 'нет связи');
+      syncState.running = null;
+      var report = applySheetData(payload);
+      syncState.lastOk = new Date();
+      syncState.error = '';
+      syncState.warning = '';
+      if (report.shopSkipped) {
+        syncState.warning = 'Список покупок не обновлён: на листе «Список покупок» включён фильтр, и Google вернул только ' +
+          report.shopSkipped + ' видимых позиций. Снимите фильтр в таблице (Данные → Удалить фильтр), и список тоже начнёт обновляться автоматически.';
+      }
+      if (okCount < results.length) {
+        syncState.warning = syncState.warning || 'Часть листов не ответила (' + firstErr + ') — показаны последние полученные данные.';
+      }
+      renderSyncChip();
+      return report;
+    }).catch(function (err) {
+      syncState.running = null;
+      syncState.error = err && err.message ? err.message : 'ошибка';
+      renderSyncChip();
+      throw err;
+    });
+    return syncState.running;
+  }
+
+  function initSync() {
+    var chip = $('#syncChip');
+    if (!chip) return;
+    var q = {};
+    try {
+      (window.location.search || '').replace(/^\?/, '').split('&').forEach(function (kv) {
+        if (!kv) return;
+        var p = kv.split('=');
+        q[decodeURIComponent(p[0])] = decodeURIComponent(p[1] || '');
+      });
+    } catch (e) {}
+    var intervalMs = SYNC_INTERVAL_MS;
+    if (q.sync !== undefined && q.sync !== '') {
+      var sec = parseFloat(String(q.sync).replace(',', '.'));
+      if (sec === 0) { chip.style.display = 'none'; return; }   /* ?sync=0 — синхронизация выключена */
+      if (!isNaN(sec)) intervalMs = Math.min(3600000, Math.max(3000, sec * 1000));
+    }
+    syncState.intervalMs = intervalMs;
+
+    function schedule(delay) {
+      if (syncState.timer) window.clearTimeout(syncState.timer);
+      syncState.timer = window.setTimeout(function () {
+        if (document.hidden) { schedule(syncState.intervalMs); return; }
+        triggerSync();
+      }, delay == null ? syncState.intervalMs : delay);
+    }
+    function triggerSync() {
+      if (syncState.timer) { window.clearTimeout(syncState.timer); syncState.timer = null; }
+      runSync().then(function () { schedule(); }, function () { schedule(); });
+    }
+    window.NY_SYNC.trigger = triggerSync;
+    $('#syncNow').addEventListener('click', triggerSync);
+    document.addEventListener('visibilitychange', function () { if (!document.hidden) triggerSync(); });
+    window.addEventListener('online', function () { triggerSync(); });
+    triggerSync();
+  }
+
+  window.NY_SYNC = {
+    refresh: function () { return runSync(); },
+    apply: applySheetData,
+    trigger: null,
+    state: syncState,
+    parsers: {
+      menu: parseMenuRows, attendance: parseAttendanceRows, norms: parseNormsRows,
+      shop: parseShopRows, free: parseFreeText, lines: parseMenuLines, dishId: sheetDishId
+    }
+  };
+
+  /* ═══════════════════════════════════════════════════════════
      Старт
      ═══════════════════════════════════════════════════════════ */
   function init() {
@@ -970,6 +1511,8 @@
     initHeader();
     bindEvents();
     initReveal();
+    updateSummaryTexts();
+    initSync();
   }
 
   if (document.readyState === 'loading') {
