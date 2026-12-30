@@ -1373,27 +1373,42 @@
   /* ── Индикатор и периодическая проверка ────────────────────── */
   function pad2(n) { return (n < 10 ? '0' : '') + n; }
   function clockText(d) { return pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds()); }
-  function setSyncChip(stateName, text, title) {
+  function setSyncChip(stateName, text, title, noteText) {
     var chip = $('#syncChip');
     if (!chip) return;
     chip.setAttribute('data-state', stateName);
     var t = $('#syncText');
     if (t) t.textContent = text;
     chip.title = title || '';
+    var noteBody = noteText || title || '';
+    syncState.note = noteBody;
+    var note = $('#syncNote');
+    if (note) {
+      while (note.firstChild) note.removeChild(note.firstChild);
+      if (noteBody) {
+        var head = document.createElement('b');
+        head.textContent = stateName === 'warn' ? 'Почему «частично»' : stateName === 'error' ? 'Нет связи с таблицей' : 'Синхронизация';
+        note.appendChild(head);
+        note.appendChild(document.createTextNode(noteBody));
+      } else {
+        note.hidden = true;
+      }
+    }
   }
   function renderSyncChip() {
     if (syncState.running) return;
     var sec = Math.round(syncState.intervalMs / 1000);
     var every = 'Проверка не чаще раза в ' + (sec === 1 ? 'секунду' : sec + ' с') + '; нажмите ↻, чтобы проверить сейчас.';
     if (syncState.error) {
+      var errMsg = 'Не удалось получить таблицу: ' + syncState.error + '.';
       setSyncChip('error',
         syncState.lastOk ? ('Нет связи с таблицей · данные на ' + clockText(syncState.lastOk)) : 'Нет связи с таблицей · показаны сохранённые данные',
-        'Не удалось получить таблицу: ' + syncState.error + '. ' + every);
+        errMsg + ' ' + every, errMsg + ' Сайт продолжает попытки каждую секунду.');
     } else if (syncState.warning) {
-      setSyncChip('warn', 'Синхронизировано частично · ' + clockText(syncState.lastOk || new Date()), syncState.warning + ' ' + every);
+      setSyncChip('warn', 'Синхронизировано частично · ' + clockText(syncState.lastOk || new Date()), syncState.warning + ' ' + every, syncState.warning);
     } else if (syncState.lastOk) {
       setSyncChip('ok', 'Таблица синхронизирована · ' + clockText(syncState.lastOk),
-        'Данные совпадают с Google-таблицей. ' + every);
+        'Данные совпадают с Google-таблицей. ' + every, 'Данные совпадают с Google-таблицей.');
     }
   }
 
@@ -1483,10 +1498,22 @@
       runSync().then(next, next);
     }
     window.NY_SYNC.trigger = triggerSync;
-    $('#syncNow').addEventListener('click', function () {
+    $('#syncNow').addEventListener('click', function (e) {
+      e.stopPropagation();
       if (syncState.running) return;
       setSyncChip('syncing', 'Проверяю таблицу…', 'Читаю листы «Меню», «Нормы и рецепты», «Список покупок» и «2027»');
       triggerSync();
+    });
+    /* нажатие на сам индикатор показывает/скрывает пояснение (важно на телефоне, где нет hover-подсказки) */
+    chip.addEventListener('click', function (e) {
+      if (e.target.closest('#syncNow')) return;
+      var note = $('#syncNote');
+      if (!note || !syncState.note) return;
+      note.hidden = !note.hidden;
+    });
+    document.addEventListener('click', function (e) {
+      var note = $('#syncNote');
+      if (note && !note.hidden && !chip.contains(e.target)) note.hidden = true;
     });
     document.addEventListener('visibilitychange', function () { if (!document.hidden) triggerSync(); });
     window.addEventListener('online', function () { triggerSync(); });
