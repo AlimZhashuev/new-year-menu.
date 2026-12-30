@@ -52,8 +52,7 @@
   var state = {
     day: 1,          /* по умолчанию — 31 декабря, главный день меню */
     cat: 'all',
-    people: 10,
-    days: 5
+    personDays: D.PERSON_DAYS   /* 46 чел.-дней: 4 + 13 + 16 + 9 + 4 */
   };
 
   /* ═══════════════════════════════════════════════════════════
@@ -99,12 +98,18 @@
     return '<div class="dish-card dish-card--static">' + inner + '</div>';
   }
 
-  function mealColumn(meal, items) {
+  function mealColumn(meal, items, day) {
     var listHtml = items.map(dishCard).join('');
+    var att = day && day.attendance ? day.attendance[meal.key] : null;
+    var countText = '';
+    if (items.length) {
+      countText = items.length + ' ' + plural(items.length, ['блюдо', 'блюда', 'блюд']);
+      if (att) countText += ' · ' + att + ' чел.';
+    }
     return '<section class="meal' + (meal.wide ? ' meal--wide' : '') + '" aria-label="' + meal.label + '">' +
       '<h4 class="meal__head">' +
         '<span class="meal__icon">' + icon(meal.icon) + '</span>' + meal.label +
-        (items.length ? '<span class="meal__count">' + items.length + ' ' + plural(items.length, ['блюдо', 'блюда', 'блюд']) + '</span>' : '') +
+        (countText ? '<span class="meal__count">' + countText + '</span>' : '') +
       '</h4>' +
       '<div class="meal__list">' +
         (items.length ? listHtml : '<div class="meal-empty">' + icon('ui-snow') + 'Приём пищи не запланирован</div>') +
@@ -116,8 +121,8 @@
     var d = D.DAYS[state.day];
     var diff = d.kcal - D.REF_KCAL;
     var diffText = diff > 0
-      ? 'на <b>' + fmt(diff) + ' ккал</b> выше ориентира ' + fmt(D.REF_KCAL)
-      : 'на <b>' + fmt(-diff) + ' ккал</b> ниже ориентира ' + fmt(D.REF_KCAL);
+      ? 'на <b>' + fmt(diff) + ' ккал</b> выше среднего ' + fmt(D.REF_KCAL)
+      : 'на <b>' + fmt(-diff) + ' ккал</b> ниже среднего ' + fmt(D.REF_KCAL);
     dayPanelEl.innerHTML =
       '<div class="day-anim">' +
         '<div class="day-head">' +
@@ -131,7 +136,7 @@
           '</div>' +
         '</div>' +
         '<div class="meals">' +
-          MEALS.map(function (m) { return mealColumn(m, d.meals[m.key] || []); }).join('') +
+          MEALS.map(function (m) { return mealColumn(m, d.meals[m.key] || [], d); }).join('') +
         '</div>' +
       '</div>';
     dayPanelEl.setAttribute('aria-labelledby', 'tab-' + d.id);
@@ -213,7 +218,7 @@
     var big = isMass ? 'кг' : 'л';
     var small = isMass ? 'г' : 'мл';
     if (value >= 1000) return fmtUnit(value / 1000, big);
-    return fmtUnit(value, small);
+    return Math.round(value).toLocaleString('ru-RU') + ' ' + small;
   }
   function fmtUnit(num, unit) {
     var rounded = Math.round(num * 100) / 100;
@@ -226,7 +231,7 @@
         '<div class="free-card__icon tone-' + item.tone + '"><svg viewBox="0 0 64 64" aria-hidden="true"><use href="#' + item.icon + '"></use></svg></div>' +
         '<div class="free-card__main">' +
           '<h4>' + esc(item.name) + '</h4>' +
-          '<p class="free-card__rate"><b>' + item.rate + ' ' + item.unit + '</b> на человека в день</p>' +
+          '<p class="free-card__rate"><b>' + item.rate + ' ' + item.unit + '</b> на человеко-день</p>' +
           '<p class="free-card__total">≈ <b data-total="' + item.id + '"></b><small data-basis="' + item.id + '"></small></p>' +
           (item.note ? '<p class="free-card__note">' + esc(item.note) + '</p>' : '') +
         '</div>' +
@@ -262,28 +267,24 @@
   }
 
   function updateFreeTotals() {
+    var pd = state.personDays;
     D.FREE_DAILY.forEach(function (item) {
-      var total = item.rate * state.people * state.days;
+      var total = (item.rateCalc || item.rate) * pd;
       var el = freeDailyEl.querySelector('[data-total="' + item.id + '"]');
       if (el) el.textContent = formatAmount(total, item.unit);
       var basis = freeDailyEl.querySelector('[data-basis="' + item.id + '"]');
       if (basis) {
-        basis.textContent = 'на ' + state.people + ' ' + plural(state.people, PEOPLE_FORMS) + ' × ' +
-          state.days + ' ' + plural(state.days, ['день', 'дня', 'дней']);
+        basis.textContent = 'на ' + pd + ' ' + plural(pd, ['человеко-день', 'человеко-дня', 'человеко-дней']);
       }
     });
   }
 
   function updateCalc() {
-    $('#calcPeople').textContent = state.people;
-    $('#calcDays').textContent = state.days;
+    $('#calcPersonDays').textContent = state.personDays;
     $$('[data-step]', calcEl).forEach(function (btn) {
-      var which = btn.dataset.step;
       var dir = Number(btn.dataset.dir);
-      var min = 1;
-      var max = which === 'people' ? 30 : 10;
-      var v = state[which];
-      btn.disabled = (dir < 0 && v <= min) || (dir > 0 && v >= max);
+      var v = state[btn.dataset.step];
+      btn.disabled = (dir < 0 && v <= 1) || (dir > 0 && v >= 100);
     });
     updateFreeTotals();
   }
@@ -297,33 +298,34 @@
   var TICKS = [0, 1000, 2000, 3000, 4000];
 
   function renderKpis() {
-    var kcals = D.DAYS.map(function (d) { return d.kcal; });
-    var avg = Math.round(kcals.reduce(function (a, b) { return a + b; }, 0) / kcals.length);
+    var pd = D.DAYS.reduce(function (a, d) { return a + d.people; }, 0);
+    var kcalTotal = D.DAYS.reduce(function (a, d) { return a + d.kcal * d.people; }, 0);
+    var avg = Math.round(kcalTotal / pd);          /* средневзвешенное по человеко-дням */
     var maxD = D.DAYS.reduce(function (a, b) { return b.kcal > a.kcal ? b : a; });
     var minD = D.DAYS.reduce(function (a, b) { return b.kcal < a.kcal ? b : a; });
     kpiRowEl.innerHTML =
       '<div class="kpi">' +
         '<span class="kpi__label">Среднее за поездку</span>' +
         '<span class="kpi__value">' + fmt(avg) + '<small>ккал/чел.</small></span>' +
-        '<span class="kpi__sub">по ' + D.DAYS.length + ' дням · ориентир ' + fmt(D.REF_KCAL) + '</span>' +
+        '<span class="kpi__sub">' + fmt(pd) + ' чел.-дней · ' + fmt(D.KCAL_TOTAL) + ' ккал всего</span>' +
       '</div>' +
       '<div class="kpi">' +
         '<span class="kpi__label">Пик калорийности</span>' +
         '<span class="kpi__value">' + fmt(maxD.kcal) + '<small>ккал/чел.</small></span>' +
-        '<span class="kpi__sub">' + longDate(maxD.date) + ' · ' + maxD.people + ' ' + plural(maxD.people, PEOPLE_FORMS) + ' · +' + fmt(maxD.kcal - D.REF_KCAL) + ' к ориентиру</span>' +
+        '<span class="kpi__sub">' + longDate(maxD.date) + ' · ' + maxD.people + ' ' + plural(maxD.people, PEOPLE_FORMS) + ' · +' + fmt(maxD.kcal - D.REF_KCAL) + ' к среднему</span>' +
       '</div>' +
       '<div class="kpi">' +
         '<span class="kpi__label">Самый лёгкий день</span>' +
         '<span class="kpi__value">' + fmt(minD.kcal) + '<small>ккал/чел.</small></span>' +
-        '<span class="kpi__sub">' + longDate(minD.date) + ' · ' + minD.people + ' ' + plural(minD.people, PEOPLE_FORMS) + ' · −' + fmt(D.REF_KCAL - minD.kcal) + ' к ориентиру</span>' +
+        '<span class="kpi__sub">' + longDate(minD.date) + ' · ' + minD.people + ' ' + plural(minD.people, PEOPLE_FORMS) + ' · −' + fmt(D.REF_KCAL - minD.kcal) + ' к среднему</span>' +
       '</div>';
   }
 
   function deltaText(d) {
     var diff = d.kcal - D.REF_KCAL;
     return diff >= 0
-      ? '+' + fmt(diff) + ' к ориентиру ' + fmt(D.REF_KCAL)
-      : '−' + fmt(-diff) + ' к ориентиру ' + fmt(D.REF_KCAL);
+      ? '+' + fmt(diff) + ' к среднему ' + fmt(D.REF_KCAL)
+      : '−' + fmt(-diff) + ' к среднему ' + fmt(D.REF_KCAL);
   }
 
   function renderChart() {
@@ -361,7 +363,7 @@
       '<div class="viz-head">' +
         '<div>' +
           '<h3 class="viz-title">Калорийность по дням</h3>' +
-          '<p class="viz-sub">ккал на человека · ориентир ' + fmt(D.REF_KCAL) + '</p>' +
+          '<p class="viz-sub">ккал на человека · среднее ' + fmt(D.REF_KCAL) + '</p>' +
         '</div>' +
         '<button class="viz-toggle" type="button" aria-expanded="false" aria-controls="vizTable">Показать таблицей</button>' +
       '</div>' +
@@ -370,7 +372,7 @@
           TICKS.map(function (t) {
             return '<span class="viz-gl' + (t === 0 ? ' viz-gl--base' : '') + '" style="--x:' + (t / AXIS_MAX * 100) + '%"></span>';
           }).join('') +
-          '<span class="viz-refline" style="--x:' + refP + '"><em>ориентир ' + fmt(D.REF_KCAL) + '</em></span>' +
+          '<span class="viz-refline" style="--x:' + refP + '"><em>среднее ' + fmt(D.REF_KCAL) + '</em></span>' +
         '</div>' +
         '<div class="viz-rows" role="list" aria-label="Калорийность по дням, килокалорий на человека">' + rows + '</div>' +
         '<div class="viz-ticks" aria-hidden="true">' +
@@ -383,7 +385,7 @@
       '<div class="viz-table-wrap" id="vizTable" hidden>' +
         '<table class="viz-table">' +
           '<caption>Таблица данных: калорийность по дням, ккал на человека</caption>' +
-          '<thead><tr><th scope="col">Дата</th><th scope="col">Человек</th><th scope="col">Ккал/чел.</th><th scope="col">К ориентиру ' + fmt(D.REF_KCAL) + '</th></tr></thead>' +
+          '<thead><tr><th scope="col">Дата</th><th scope="col">Человек</th><th scope="col">Ккал/чел.</th><th scope="col">К среднему ' + fmt(D.REF_KCAL) + '</th></tr></thead>' +
           '<tbody>' + tableRows + '</tbody>' +
         '</table>' +
       '</div>';
@@ -493,7 +495,7 @@
   /* ═══════════════════════════════════════════════════════════
      05 · Список покупок
      ═══════════════════════════════════════════════════════════ */
-  var SHOP_KEY = 'ny-menu-2027-shopping-v1';
+  var SHOP_KEY = 'ny-menu-2027-shopping-v2';
   var shopGroupsEl = $('#shopGroups');
   var shopFillEl = $('#shopFill');
   var shopDoneEl = $('#shopDone');
@@ -523,14 +525,18 @@
           '<span class="shop-group__count" data-count="' + gi + '"></span>' +
         '</header>' +
         '<ul class="shop-list">' +
-          g.items.map(function (text, ii) {
+          g.items.map(function (item, ii) {
             var id = 'g' + gi + '-' + ii;
             total++;
             var checked = !!shopState[id];
+            var flag = item.flag ? '<em class="shop-item__flag">' + esc(item.flag) + '</em>' : '';
             return '<li><label class="shop-item' + (checked ? ' is-done' : '') + '">' +
               '<input type="checkbox" data-shop="' + id + '"' + (checked ? ' checked' : '') + '>' +
               '<span class="shop-item__box"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#ui-check"></use></svg></span>' +
-              '<span class="shop-item__text">' + esc(text) + '</span>' +
+              '<span class="shop-item__text">' +
+                '<span class="shop-item__line"><b>' + esc(item.name) + '</b> — ' + esc(item.qty) + flag + '</span>' +
+                (item.note ? '<small>' + esc(item.note) + '</small>' : '') +
+              '</span>' +
             '</label></li>';
           }).join('') +
         '</ul>' +
@@ -585,6 +591,7 @@
           '<ul class="modal__meta">' +
             '<li>' + icon('ui-clock') + '<span><i>Время</i><b>' + esc(d.time) + '</b></span></li>' +
             '<li>' + icon('ui-users') + '<span><i>Выход</i><b>' + esc(d.output) + '</b></span></li>' +
+            (d.kcal ? '<li>' + icon('ui-fire') + '<span><i>Калорийность</i><b>' + esc(d.kcal) + '</b></span></li>' : '') +
           '</ul>' +
         '</div>' +
       '</div>' +
@@ -908,8 +915,7 @@
       if (!btn || btn.disabled) return;
       var which = btn.dataset.step;
       var dir = Number(btn.dataset.dir);
-      var max = which === 'people' ? 30 : 10;
-      state[which] = Math.min(max, Math.max(1, state[which] + dir));
+      state[which] = Math.min(100, Math.max(1, state[which] + dir));
       updateCalc();
     });
 
